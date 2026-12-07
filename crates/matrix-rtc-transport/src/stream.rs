@@ -86,18 +86,21 @@ impl MediaStreamKind {
     }
 
     /// The kind of a published share's picture, or its sound with `audio`,
-    /// read from the publication's track name: `screen:2` and `screen:3` are
-    /// the second and the third share, `screen_audio:2` and `screen_audio:3`
-    /// their sound, and any other name, none included, is the first, as every
-    /// client named its one share before there were several.
-    pub fn screen_share_named(track_name: &str, audio: bool) -> Self {
+    /// read from the publication's track name as the desktop reads it
+    /// (`shareOfTrackName` in element-call's `sdk/src/utils/shares.ts`):
+    /// `screen:<n>`, or `screen_audio:<n>` for the sound, with `n` from 1 to
+    /// 99 and no leading zero, is share `n`; any other name, none included, is
+    /// the first, as every client named its one share before there were
+    /// several. `None` for a share above
+    /// [`MAX_SCREEN_SHARES`](Self::MAX_SCREEN_SHARES), which a receiver
+    /// ignores: not subscribed, no tile, its sound not played.
+    pub fn screen_share_named(track_name: &str, audio: bool) -> Option<Self> {
         let prefix = if audio { "screen_audio:" } else { "screen:" };
-        let number = match track_name.strip_prefix(prefix) {
-            Some("2") => 2,
-            Some("3") => 3,
-            _ => 1,
-        };
-        Self::screen_share(number, audio).expect("1 to 3 are shares")
+        let number = track_name
+            .strip_prefix(prefix)
+            .and_then(share_number)
+            .unwrap_or(1);
+        Self::screen_share(number, audio)
     }
 
     /// The track name a publication of this kind goes out under, which is how
@@ -119,6 +122,15 @@ impl MediaStreamKind {
     }
 }
 
+/// The `n` of `screen:<n>`: one or two digits, the first not 0, as the
+/// desktop's `[1-9]\d?`.
+fn share_number(digits: &str) -> Option<u8> {
+    let bytes = digits.as_bytes();
+    let well_formed =
+        matches!(bytes.len(), 1 | 2) && bytes.iter().all(u8::is_ascii_digit) && bytes[0] != b'0';
+    well_formed.then(|| digits.parse().ok()).flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::MediaStreamKind;
@@ -132,15 +144,19 @@ mod tests {
             "screen",
             "screen:",
             "screen:1",
-            "screen:4",
+            "screen:0",
             "screen:02",
+            "screen:100",
             "screen:2 ",
+            "screen:-2",
+            "screen:2a",
             "Screen:2",
             "screen_audio:2",
+            "screen:\u{0662}",
         ] {
             assert_eq!(
                 MediaStreamKind::screen_share_named(name, false),
-                ScreenShare,
+                Some(ScreenShare),
                 "{name:?}"
             );
         }
@@ -148,13 +164,13 @@ mod tests {
             "",
             "audio",
             "screen_audio:1",
-            "screen_audio:4",
+            "screen_audio:03",
             "screen_audio:3 ",
             "screen:2",
         ] {
             assert_eq!(
                 MediaStreamKind::screen_share_named(name, true),
-                ScreenShareAudio,
+                Some(ScreenShareAudio),
                 "{name:?}"
             );
         }
@@ -164,20 +180,38 @@ mod tests {
     fn the_second_and_the_third_share_are_named_so() {
         assert_eq!(
             MediaStreamKind::screen_share_named("screen:2", false),
-            ScreenShare2
+            Some(ScreenShare2)
         );
         assert_eq!(
             MediaStreamKind::screen_share_named("screen:3", false),
-            ScreenShare3
+            Some(ScreenShare3)
         );
         assert_eq!(
             MediaStreamKind::screen_share_named("screen_audio:2", true),
-            ScreenShareAudio2
+            Some(ScreenShareAudio2)
         );
         assert_eq!(
             MediaStreamKind::screen_share_named("screen_audio:3", true),
-            ScreenShareAudio3
+            Some(ScreenShareAudio3)
         );
+    }
+
+    #[test]
+    fn a_share_above_three_is_ignored() {
+        for name in ["screen:4", "screen:12", "screen:99"] {
+            assert_eq!(
+                MediaStreamKind::screen_share_named(name, false),
+                None,
+                "{name:?}"
+            );
+        }
+        for name in ["screen_audio:4", "screen_audio:12", "screen_audio:99"] {
+            assert_eq!(
+                MediaStreamKind::screen_share_named(name, true),
+                None,
+                "{name:?}"
+            );
+        }
     }
 
     #[test]
@@ -193,7 +227,7 @@ mod tests {
                 .expect("a further share is named");
             assert_eq!(
                 MediaStreamKind::screen_share_named(name, kind.is_screen_share_audio()),
-                kind
+                Some(kind)
             );
         }
         for kind in [Microphone, Camera, ScreenShare, ScreenShareAudio, Data] {

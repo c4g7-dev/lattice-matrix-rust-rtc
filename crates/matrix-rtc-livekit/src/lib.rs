@@ -41,6 +41,7 @@ pub mod keys;
 // detector inside are test utilities gated on `cfg(test)`/the `testing` feature.
 pub mod media;
 pub mod session;
+mod share_claims;
 pub mod token;
 pub mod transport_impl;
 pub mod video_encoding;

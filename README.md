@@ -20,7 +20,9 @@ What differs from `v0.5.0`:
   name `screen:2` or `screen:3`, its sound `screen_audio:2` or `screen_audio:3`. A remote publication with source
   `ScreenShare` so named is `MediaStreamKind::ScreenShare2` or `ScreenShare3` (`FfiStreamKind.SCREEN_SHARE2`, ... in
   Kotlin), its sound `ScreenShareAudio2` or `ScreenShareAudio3`; any other name, none included, is the first share,
-  as before. Each is subscribed, constrained (the publication is found by its source and its name), received and
+  as before. As the desktop reads them: a share numbered above 3 (`screen:4` to `screen:99`) is ignored, and of two
+  publications of one member under one share number (a second unnamed share included) only the first seen is kept;
+  the other is never subscribed and is no stream, no tile and no sound, until the first ends. Each is subscribed, constrained (the publication is found by its source and its name), received and
   removed on its own, so the end of the second leaves the first alone, and its sound comes in two channels as the
   first's. Each further share is a tile of its own, `TileKind::ScreenShare2` or `ScreenShare3`, a hero like the
   first and ranked after the member's first share. The new kinds come after the old ones in each enum, whose order

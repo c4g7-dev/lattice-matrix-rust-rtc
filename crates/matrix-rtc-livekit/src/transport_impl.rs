@@ -457,6 +457,10 @@ impl LiveKitTransportConnection {
                 continue;
             }
             for publication in participant.track_publications().into_values() {
+                // InterCom: a share ignored here is never subscribed.
+                if received_kind(session, identity.as_str(), &publication).is_none() {
+                    continue;
+                }
                 if !publication.is_desired() {
                     log::debug!(
                         "subscribing to {identity}'s {:?} on {}",
@@ -791,13 +795,16 @@ impl TransportConnection for LiveKitTransportConnection {
             return Ok(());
         };
         // InterCom: by source and name, so that each of a member's shares
-        // has constraints of its own.
+        // has constraints of its own, and never a publication ignored.
         let is_of_kind = |publication: &RemoteTrackPublication| {
             stream_kind(
                 publication.source(),
                 publication.kind(),
                 &publication.name(),
-            ) == kind
+            ) == Some(kind)
+                && !session
+                    .share_claims()
+                    .is_ignored(identity, kind, publication.sid().as_str())
         };
         let Some(publication) = participant
             .track_publications()
@@ -1163,15 +1170,67 @@ async fn translate_room_events(
             RoomEvent::ParticipantConnected(participant) => Some(ConnectionEvent::RemoteJoined {
                 identity: participant.identity().to_string(),
             }),
-            RoomEvent::ParticipantDisconnected(participant) => Some(ConnectionEvent::RemoteLeft {
-                identity: participant.identity().to_string(),
-            }),
+            RoomEvent::ParticipantDisconnected(participant) => {
+                if let Some(session) = session.upgrade() {
+                    session
+                        .share_claims()
+                        .forget(participant.identity().as_str());
+                }
+                Some(ConnectionEvent::RemoteLeft {
+                    identity: participant.identity().to_string(),
+                })
+            }
             RoomEvent::TrackPublished {
                 publication,
                 participant,
             } => {
-                if owner.wants(participant.identity().as_str()) {
+                let identity = participant.identity();
+                // InterCom: the number is taken as the publication is first
+                // seen, wanted or not, so that the first one keeps it.
+                let received = session.upgrade().is_some_and(|session| {
+                    received_kind(&session, identity.as_str(), &publication).is_some()
+                });
+                if received && owner.wants(identity.as_str()) {
                     publication.set_subscribed(true);
+                }
+                None
+            }
+            // InterCom: a share's number is free again, for another
+            // publication of it that was ignored while this one ran.
+            RoomEvent::TrackUnpublished {
+                publication,
+                participant,
+            } => {
+                if let Some(session) = session.upgrade() {
+                    let identity = participant.identity();
+                    if let Some(kind) = stream_kind(
+                        publication.source(),
+                        publication.kind(),
+                        &publication.name(),
+                    ) && session.share_claims().release(
+                        identity.as_str(),
+                        kind,
+                        publication.sid().as_str(),
+                    ) {
+                        let next = participant
+                            .track_publications()
+                            .into_values()
+                            .find(|other| {
+                                other.sid() != publication.sid()
+                                    && stream_kind(other.source(), other.kind(), &other.name())
+                                        == Some(kind)
+                            });
+                        if let Some(next) = next
+                            && received_kind(&session, identity.as_str(), &next).is_some()
+                            && owner.wants(identity.as_str())
+                            && !next.is_desired()
+                        {
+                            log::debug!(
+                                "{identity}'s {kind:?} is now its next publication of that number"
+                            );
+                            next.set_subscribed(true);
+                        }
+                    }
                 }
                 None
             }
@@ -1179,12 +1238,14 @@ async fn translate_room_events(
                 track,
                 publication,
                 participant,
-            } => {
-                let kind = stream_kind(
-                    publication.source(),
-                    publication.kind(),
-                    &publication.name(),
-                );
+            } => 'subscribed: {
+                // InterCom: a share ignored here is let go and never added.
+                let Some(kind) = session.upgrade().and_then(|session| {
+                    received_kind(&session, participant.identity().as_str(), &publication)
+                }) else {
+                    publication.set_subscribed(false);
+                    break 'subscribed None;
+                };
                 // In an encrypted call livekit attaches no frame cryptor to a
                 // track declared unencrypted: its frames would be played as
                 // they come. The SFU relays that declaration, so it could also
@@ -1209,26 +1270,31 @@ async fn translate_room_events(
             {
                 None
             }
+            // InterCom: nor was a share ignored here.
             RoomEvent::TrackUnsubscribed {
                 publication,
                 participant,
                 ..
-            } => Some(ConnectionEvent::TrackRemoved {
+            } => is_received(
+                &session,
+                participant.identity().as_str(),
+                publication.source(),
+                publication.kind(),
+                &publication.name(),
+                publication.sid().as_str(),
+            )
+            .map(|kind| ConnectionEvent::TrackRemoved {
                 identity: participant.identity().to_string(),
-                kind: stream_kind(
-                    publication.source(),
-                    publication.kind(),
-                    &publication.name(),
-                ),
+                kind,
             }),
             RoomEvent::TrackMuted {
                 participant,
                 publication,
-            } => remote_mute_event(&participant, &publication, true),
+            } => remote_mute_event(&session, &participant, &publication, true),
             RoomEvent::TrackUnmuted {
                 participant,
                 publication,
-            } => remote_mute_event(&participant, &publication, false),
+            } => remote_mute_event(&session, &participant, &publication, false),
             RoomEvent::ActiveSpeakersChanged { .. } => {
                 // The SFU sends speaker *changes* (who started, whose level
                 // moved, who stopped) and the room re-emits each as if it were
@@ -1308,18 +1374,22 @@ async fn translate_room_events(
 
 /// Mute translation, shared by the muted/unmuted arms. Mute events fire for
 /// local tracks too; those map onto our own membership via the identity, so
-/// they are forwarded like any other.
+/// they are forwarded like any other. InterCom: none for a share ignored here.
 fn remote_mute_event(
+    session: &Weak<LiveKitSession>,
     participant: &Participant,
     publication: &TrackPublication,
     muted: bool,
 ) -> Option<ConnectionEvent> {
     let identity = participant.identity().to_string();
-    let kind = stream_kind(
+    let kind = is_received(
+        session,
+        &identity,
         publication.source(),
         publication.kind(),
         &publication.name(),
-    );
+        publication.sid().as_str(),
+    )?;
     Some(if muted {
         ConnectionEvent::TrackMuted { identity, kind }
     } else {
@@ -1369,18 +1439,70 @@ fn requested_size(detail: VideoDetail, source: Option<(u32, u32)>) -> Option<(u3
 ///
 /// InterCom: a share's number is in its track `name`: `screen:2`,
 /// `screen_audio:2` and so on are a member's further shares, any other name
-/// the first ([`MediaStreamKind::screen_share_named`]).
-fn stream_kind(source: TrackSource, kind: TrackKind, name: &str) -> MediaStreamKind {
+/// the first ([`MediaStreamKind::screen_share_named`]). `None` for a share
+/// above the third, which is ignored.
+fn stream_kind(source: TrackSource, kind: TrackKind, name: &str) -> Option<MediaStreamKind> {
     match source {
-        TrackSource::Microphone => MediaStreamKind::Microphone,
-        TrackSource::Camera => MediaStreamKind::Camera,
+        TrackSource::Microphone => Some(MediaStreamKind::Microphone),
+        TrackSource::Camera => Some(MediaStreamKind::Camera),
         TrackSource::Screenshare => MediaStreamKind::screen_share_named(name, false),
         TrackSource::ScreenshareAudio => MediaStreamKind::screen_share_named(name, true),
-        TrackSource::Unknown => match kind {
+        TrackSource::Unknown => Some(match kind {
             TrackKind::Audio => MediaStreamKind::Microphone,
             TrackKind::Video => MediaStreamKind::Camera,
-        },
+        }),
     }
+}
+
+/// InterCom: the kind remote `publication` of `identity` is received as in
+/// `session`, or `None` where it is ignored: a share above the third, or a
+/// second publication of a share number while the first is there
+/// ([`ShareClaims`](crate::share_claims::ShareClaims)). Takes the number when
+/// it is free.
+fn received_kind(
+    session: &LiveKitSession,
+    identity: &str,
+    publication: &RemoteTrackPublication,
+) -> Option<MediaStreamKind> {
+    let Some(kind) = stream_kind(
+        publication.source(),
+        publication.kind(),
+        &publication.name(),
+    ) else {
+        log::debug!(
+            "ignoring {identity}'s screen share named {:?}: above the third",
+            publication.name()
+        );
+        return None;
+    };
+    let received = session
+        .share_claims()
+        .claim(identity, kind, publication.sid().as_str());
+    if !received {
+        log::debug!(
+            "ignoring {identity}'s second {kind:?} ({}): the first is kept",
+            publication.sid()
+        );
+    }
+    received.then_some(kind)
+}
+
+/// InterCom: the kind a publication of `identity` is received as, or `None`
+/// where it is ignored (see [`received_kind`]). Takes nothing: for the events
+/// of a publication already seen, ours included.
+fn is_received(
+    session: &Weak<LiveKitSession>,
+    identity: &str,
+    source: TrackSource,
+    kind: TrackKind,
+    name: &str,
+    sid: &str,
+) -> Option<MediaStreamKind> {
+    let kind = stream_kind(source, kind, name)?;
+    let ignored = session
+        .upgrade()
+        .is_some_and(|session| session.share_claims().is_ignored(identity, kind, sid));
+    (!ignored).then_some(kind)
 }
 
 /// Map the frame cryptor's state onto the transport-neutral vocabulary.
@@ -1611,69 +1733,73 @@ mod tests {
                 TrackSource::Screenshare,
                 Video,
                 "",
-                MediaStreamKind::ScreenShare,
+                Some(MediaStreamKind::ScreenShare),
             ),
             (
                 TrackSource::Screenshare,
                 Video,
                 "video",
-                MediaStreamKind::ScreenShare,
+                Some(MediaStreamKind::ScreenShare),
             ),
             (
                 TrackSource::Screenshare,
                 Video,
-                "screen:4",
-                MediaStreamKind::ScreenShare,
+                "screen:02",
+                Some(MediaStreamKind::ScreenShare),
             ),
+            // A share above the third is ignored, its sound too.
+            (TrackSource::Screenshare, Video, "screen:4", None),
+            (TrackSource::Screenshare, Video, "screen:12", None),
+            (TrackSource::ScreenshareAudio, Audio, "screen_audio:4", None),
             (
                 TrackSource::ScreenshareAudio,
                 Audio,
                 "audio",
-                MediaStreamKind::ScreenShareAudio,
+                Some(MediaStreamKind::ScreenShareAudio),
             ),
             // A further share by its name.
             (
                 TrackSource::Screenshare,
                 Video,
                 "screen:2",
-                MediaStreamKind::ScreenShare2,
+                Some(MediaStreamKind::ScreenShare2),
             ),
             (
                 TrackSource::Screenshare,
                 Video,
                 "screen:3",
-                MediaStreamKind::ScreenShare3,
+                Some(MediaStreamKind::ScreenShare3),
             ),
             (
                 TrackSource::ScreenshareAudio,
                 Audio,
                 "screen_audio:2",
-                MediaStreamKind::ScreenShareAudio2,
+                Some(MediaStreamKind::ScreenShareAudio2),
             ),
             (
                 TrackSource::ScreenshareAudio,
                 Audio,
                 "screen_audio:3",
-                MediaStreamKind::ScreenShareAudio3,
+                Some(MediaStreamKind::ScreenShareAudio3),
             ),
             // The name counts for a share only.
             (
                 TrackSource::Camera,
                 Video,
                 "screen:2",
-                MediaStreamKind::Camera,
+                Some(MediaStreamKind::Camera),
             ),
             (
                 TrackSource::Microphone,
                 Audio,
                 "screen_audio:2",
-                MediaStreamKind::Microphone,
+                Some(MediaStreamKind::Microphone),
             ),
             (
                 TrackSource::Unknown,
                 Video,
                 "screen:2",
-                MediaStreamKind::Camera,
+                Some(MediaStreamKind::Camera),
             ),
         ];
         for (source, media, name, expected) in cases {
@@ -1701,7 +1827,10 @@ mod tests {
                 TrackKind::Audio
             };
             let name = share.screen_share_track_name().unwrap_or("video");
-            assert_eq!(stream_kind(livekit_track_source(share), media, name), share);
+            assert_eq!(
+                stream_kind(livekit_track_source(share), media, name),
+                Some(share)
+            );
         }
         assert_eq!(receive_channels(MediaStreamKind::ScreenShareAudio3), 2);
         assert_eq!(receive_channels(MediaStreamKind::Microphone), 1);
