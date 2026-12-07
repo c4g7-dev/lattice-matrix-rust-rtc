@@ -150,7 +150,9 @@ export interface RtcInterruptions {
     unmappable: string[];
 }
 
-export type RtcStreamKind = "microphone" | "camera" | "screen_share" | "screen_share_audio" | "data";
+/** A member's second and third share (`screen_share_2`, ...) and their sound come after the first (`screen_share`). */
+export type RtcStreamKind = "microphone" | "camera" | "screen_share" | "screen_share_audio" | "data"
+    | "screen_share_2" | "screen_share_3" | "screen_share_audio_2" | "screen_share_audio_3";
 export type MembershipFormatMode = "msc" | "room_state";
 
 /** One roster entry, as `participants()` returns it. */

@@ -12,9 +12,12 @@
 //! automatically unless the caller passes [`RoomOptions`] with `auto_subscribe`
 //! off (see [`crate::connect_e2ee`]).
 
+use std::sync::{Mutex, MutexGuard};
+
 use livekit::{Room, RoomEvent, RoomOptions};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::share_claims::ShareClaims;
 use crate::{Error, SfuToken};
 
 /// A connected LiveKit session plus its event stream.
@@ -31,6 +34,9 @@ pub struct LiveKitConnection {
 /// A connected LiveKit SFU session.
 pub struct LiveKitSession {
     room: Room,
+    /// InterCom: which publication is each remote member's screen share of a
+    /// number, in this room (see [`ShareClaims`]).
+    share_claims: Mutex<ShareClaims>,
 }
 
 impl LiveKitSession {
@@ -47,7 +53,10 @@ impl LiveKitSession {
     ) -> Result<LiveKitConnection, Error> {
         let (room, events) = Room::connect(&token.url, &token.jwt, options).await?;
         Ok(LiveKitConnection {
-            session: LiveKitSession { room },
+            session: LiveKitSession {
+                room,
+                share_claims: Mutex::default(),
+            },
             events,
         })
     }
@@ -55,6 +64,14 @@ impl LiveKitSession {
     /// Access the underlying LiveKit [`Room`] (participants, publications, ...).
     pub fn room(&self) -> &Room {
         &self.room
+    }
+
+    /// InterCom: which publication is each remote member's screen share of a
+    /// number, in this room.
+    pub(crate) fn share_claims(&self) -> MutexGuard<'_, ShareClaims> {
+        self.share_claims
+            .lock()
+            .expect("share claims mutex poisoned")
     }
 
     /// Disconnect from the SFU.

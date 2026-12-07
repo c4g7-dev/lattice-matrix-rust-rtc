@@ -124,7 +124,7 @@ impl MediaConstraints {
     /// invisibility pauses; `low_bandwidth` pauses video kinds but leaves
     /// audio flowing.
     pub fn resolve(&self, kind: MediaStreamKind) -> ResolvedConstraints {
-        let is_video = matches!(kind, MediaStreamKind::Camera | MediaStreamKind::ScreenShare);
+        let is_video = kind.is_video();
         let demand = if !self.enabled {
             StreamDemand::Off
         } else if !self.visible || (self.low_bandwidth && is_video) {

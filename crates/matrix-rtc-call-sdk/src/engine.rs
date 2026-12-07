@@ -80,7 +80,7 @@ fn probe_undecryptable(
     constraints: MediaConstraints,
     undecryptable: bool,
 ) -> MediaConstraints {
-    let video = matches!(kind, MediaStreamKind::Camera | MediaStreamKind::ScreenShare);
+    let video = kind.is_video();
     if !undecryptable || !video || !constraints.enabled || constraints.visible {
         return constraints;
     }
@@ -2086,12 +2086,12 @@ impl Actor {
                 .roster
                 .iter()
                 .find(|p| p.is_local)
-                .and_then(|p| {
+                // InterCom: any of our shares, whichever its number.
+                .is_some_and(|p| {
                     p.streams
                         .iter()
-                        .find(|s| s.kind == MediaStreamKind::ScreenShare)
-                })
-                .is_some_and(|s| !s.muted),
+                        .any(|s| s.kind.is_screen_share() && !s.muted)
+                }),
             tile,
         });
         self.local_tx.send_if_modified(|current| {
@@ -3049,6 +3049,68 @@ mod tests {
             fx.engine
                 .remote_track("bob", MediaStreamKind::Microphone)
                 .is_none()
+        );
+    }
+
+    /// InterCom: each of a member's shares is a stream of its own, so the end
+    /// of the second leaves the first, its track and its tile, as they were.
+    #[tokio::test]
+    async fn a_second_share_ends_without_the_first() {
+        let mut fx = fixture();
+        fx.memberships
+            .send(vec![member("bob", "@bob:example.org")])
+            .unwrap();
+        rostered(&fx, &["bob"]).await;
+
+        let connection = adopt(&fx);
+        for kind in [MediaStreamKind::ScreenShare, MediaStreamKind::ScreenShare2] {
+            connection
+                .send(ConnectionEvent::TrackAdded {
+                    identity: "id-bob".to_owned(),
+                    kind,
+                    track: Arc::new(FakeTrack::new(kind)),
+                })
+                .unwrap();
+            assert_eq!(
+                next_event(&mut fx.events).await,
+                CallEvent::StreamStarted {
+                    member_id: "bob".to_owned(),
+                    kind,
+                }
+            );
+        }
+        connection
+            .send(ConnectionEvent::TrackRemoved {
+                identity: "id-bob".to_owned(),
+                kind: MediaStreamKind::ScreenShare2,
+            })
+            .unwrap();
+        assert_eq!(
+            next_event(&mut fx.events).await,
+            CallEvent::StreamStopped {
+                member_id: "bob".to_owned(),
+                kind: MediaStreamKind::ScreenShare2,
+            }
+        );
+        assert!(
+            fx.engine
+                .remote_track("bob", MediaStreamKind::ScreenShare2)
+                .is_none()
+        );
+        assert!(
+            fx.engine
+                .remote_track("bob", MediaStreamKind::ScreenShare)
+                .is_some()
+        );
+        let bob = fx
+            .engine
+            .participants()
+            .into_iter()
+            .find(|p| p.member_id == "bob")
+            .expect("bob is in the call");
+        assert_eq!(
+            bob.streams.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            [MediaStreamKind::ScreenShare]
         );
     }
 

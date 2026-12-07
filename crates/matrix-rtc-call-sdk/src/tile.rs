@@ -24,19 +24,38 @@ use crate::participant::{Participant, StreamState, UnableToDecrypt};
 /// carries their microphone state; a share tile draws the screen. Which
 /// stream a tile draws is [`TileKind::video_stream`], so a consumer never has
 /// to guess it — and a microphone can never be mistaken for a tile.
+///
+/// InterCom: a member sharing several screens or windows has a share tile for
+/// each; the second and the third are kinds of their own, after the first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TileKind {
     Person,
     ScreenShare,
+    ScreenShare2,
+    ScreenShare3,
 }
 
 impl TileKind {
+    /// The share tiles, in the order a member's shares are ranked.
+    const SHARES: [TileKind; 3] = [
+        TileKind::ScreenShare,
+        TileKind::ScreenShare2,
+        TileKind::ScreenShare3,
+    ];
+
     /// The stream this kind of tile draws.
     pub fn video_stream(self) -> MediaStreamKind {
         match self {
             TileKind::Person => MediaStreamKind::Camera,
             TileKind::ScreenShare => MediaStreamKind::ScreenShare,
+            TileKind::ScreenShare2 => MediaStreamKind::ScreenShare2,
+            TileKind::ScreenShare3 => MediaStreamKind::ScreenShare3,
         }
+    }
+
+    /// A screen share, whichever its number.
+    pub fn is_screen_share(self) -> bool {
+        self != TileKind::Person
     }
 }
 
@@ -183,8 +202,10 @@ pub fn derive_tiles(
             continue;
         }
         remote.push(camera);
-        if stream(participant, MediaStreamKind::ScreenShare).is_some() {
-            remote.push(tile(participant, TileKind::ScreenShare, speaking));
+        for share in TileKind::SHARES {
+            if stream(participant, share.video_stream()).is_some() {
+                remote.push(tile(participant, share, speaking));
+            }
         }
     }
     let by_activity = remote.len() > ranking_threshold as usize;
@@ -225,9 +246,9 @@ fn tile(p: &Participant, kind: TileKind, speaking: &HashSet<String>) -> CallTile
         kind,
         user_id: p.user_id.clone(),
         device_id: p.device_id.clone(),
-        // R3: a share is a hero. R12 falls out of derivation: the own tile is
-        // only ever built for `Camera`.
-        hero: kind == TileKind::ScreenShare,
+        // R3: a share is a hero, whichever its number. R12 falls out of
+        // derivation: the own tile is only ever built for `Camera`.
+        hero: kind.is_screen_share(),
         has_video: stream(p, kind.video_stream()).is_some_and(|s| !s.muted),
         microphone_muted: stream(p, MediaStreamKind::Microphone).is_none_or(|s| s.muted),
         speaking: speaking.contains(&p.member_id),
@@ -275,9 +296,12 @@ fn rank_key(
         Reverse(by_activity && t.has_video),
         none_last(t.joined_at_ms),
         t.member_id.clone(),
+        // A member's shares follow one another by number.
         match t.kind {
+            TileKind::Person => 0,
             TileKind::ScreenShare => 1,
-            _ => 0,
+            TileKind::ScreenShare2 => 2,
+            TileKind::ScreenShare3 => 3,
         },
     )
 }
@@ -575,6 +599,105 @@ mod tests {
         assert_eq!(share.kind, TileKind::ScreenShare);
         assert!(share.hero);
         assert!(!share.has_video);
+    }
+
+    #[test]
+    fn several_shares_of_one_member_are_a_hero_tile_each_in_number_order() {
+        let roster = [
+            member("a"),
+            publishing(
+                publishing(
+                    publishing(member("s"), MediaStreamKind::ScreenShare3, false),
+                    MediaStreamKind::ScreenShare,
+                    false,
+                ),
+                MediaStreamKind::ScreenShare2,
+                false,
+            ),
+        ];
+        let tiles = derive_tiles(&roster, &silent(), &silent(), 0);
+        assert_eq!(
+            order(&tiles.remote),
+            [
+                ("s", TileKind::ScreenShare),
+                ("s", TileKind::ScreenShare2),
+                ("s", TileKind::ScreenShare3),
+                ("a", TileKind::Person),
+                ("s", TileKind::Person),
+            ]
+        );
+        assert!(tiles.remote[..3].iter().all(|t| t.hero && t.has_video));
+        assert_eq!(
+            tiles.remote[1].kind.video_stream(),
+            MediaStreamKind::ScreenShare2
+        );
+    }
+
+    /// A share's sound makes no tile, and a further share without the first
+    /// is a tile of its own: stopping the first leaves the second as it was.
+    #[test]
+    fn a_second_share_stands_alone_when_the_first_stops() {
+        let both = publishing(
+            publishing(member("s"), MediaStreamKind::ScreenShare, false),
+            MediaStreamKind::ScreenShare2,
+            false,
+        );
+        let second = publishing(
+            publishing(member("s"), MediaStreamKind::ScreenShare2, false),
+            MediaStreamKind::ScreenShareAudio2,
+            false,
+        );
+        let before = derive_tiles(&[both], &silent(), &silent(), 0);
+        let after = derive_tiles(&[second], &silent(), &silent(), 0);
+        assert_eq!(
+            order(&after.remote),
+            [("s", TileKind::ScreenShare2), ("s", TileKind::Person)]
+        );
+        let id = |t: &Tiles, kind| t.remote.iter().find(|x| x.kind == kind).map(CallTile::id);
+        assert_eq!(
+            id(&before, TileKind::ScreenShare2),
+            id(&after, TileKind::ScreenShare2)
+        );
+    }
+
+    /// Two members sharing: each one's shares stay together, in number
+    /// order, the members in the order they would have with one share each.
+    #[test]
+    fn the_shares_of_two_members_keep_together() {
+        let mut early = publishing(
+            publishing(member("z"), MediaStreamKind::ScreenShare, false),
+            MediaStreamKind::ScreenShare2,
+            false,
+        );
+        early.joined_at_ms = Some(1000);
+        let mut late = publishing(member("a"), MediaStreamKind::ScreenShare, false);
+        late.joined_at_ms = Some(2000);
+        let tiles = derive_tiles(&[late, early], &silent(), &silent(), 0);
+        assert_eq!(
+            order(&tiles.remote),
+            [
+                ("z", TileKind::ScreenShare),
+                ("z", TileKind::ScreenShare2),
+                ("a", TileKind::ScreenShare),
+                ("z", TileKind::Person),
+                ("a", TileKind::Person),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tile_kind_draws_its_own_stream() {
+        assert_eq!(TileKind::Person.video_stream(), MediaStreamKind::Camera);
+        assert_eq!(
+            TileKind::ScreenShare.video_stream(),
+            MediaStreamKind::ScreenShare
+        );
+        assert_eq!(
+            TileKind::ScreenShare3.video_stream(),
+            MediaStreamKind::ScreenShare3
+        );
+        assert!(!TileKind::Person.is_screen_share());
+        assert!(TileKind::SHARES.iter().all(|k| k.is_screen_share()));
     }
 
     #[test]

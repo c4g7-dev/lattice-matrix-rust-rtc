@@ -98,6 +98,10 @@ async fn call_delegate(
 
 /// The stream-kind vocabulary shared with JS, matching livekit-js's
 /// `Track.Source` strings.
+///
+/// InterCom: a member's second and third share, which livekit-js tells from
+/// the first by the track name (`screen:2`, `screen_audio:2`, ...), are
+/// `screen_share_2`, `screen_share_audio_2` and so on.
 pub(crate) fn stream_kind_str(kind: MediaStreamKind) -> &'static str {
     match kind {
         MediaStreamKind::Microphone => "microphone",
@@ -105,6 +109,10 @@ pub(crate) fn stream_kind_str(kind: MediaStreamKind) -> &'static str {
         MediaStreamKind::ScreenShare => "screen_share",
         MediaStreamKind::ScreenShareAudio => "screen_share_audio",
         MediaStreamKind::Data => "data",
+        MediaStreamKind::ScreenShare2 => "screen_share_2",
+        MediaStreamKind::ScreenShare3 => "screen_share_3",
+        MediaStreamKind::ScreenShareAudio2 => "screen_share_audio_2",
+        MediaStreamKind::ScreenShareAudio3 => "screen_share_audio_3",
     }
 }
 
@@ -115,6 +123,10 @@ fn parse_stream_kind(kind: &str) -> Option<MediaStreamKind> {
         "screen_share" => MediaStreamKind::ScreenShare,
         "screen_share_audio" => MediaStreamKind::ScreenShareAudio,
         "data" => MediaStreamKind::Data,
+        "screen_share_2" => MediaStreamKind::ScreenShare2,
+        "screen_share_3" => MediaStreamKind::ScreenShare3,
+        "screen_share_audio_2" => MediaStreamKind::ScreenShareAudio2,
+        "screen_share_audio_3" => MediaStreamKind::ScreenShareAudio3,
         _ => return None,
     })
 }
@@ -172,7 +184,9 @@ impl WasmConnectionEventSink {
     /// identity, so our roster entry carries our streams too.
     ///
     /// `kind` is `microphone | camera | screen_share | screen_share_audio |
-    /// data` (livekit-js `Track.Source`, snake_case). Unknown kinds are
+    /// data` (livekit-js `Track.Source`, snake_case), or for a member's second
+    /// and third share `screen_share_2 | screen_share_3 | screen_share_audio_2
+    /// | screen_share_audio_3` (see [`stream_kind_str`]). Unknown kinds are
     /// dropped with a log line.
     #[wasm_bindgen(js_name = trackAdded)]
     pub fn track_added(&self, identity: String, kind: String) {
