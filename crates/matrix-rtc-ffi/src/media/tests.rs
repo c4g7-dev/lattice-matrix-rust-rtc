@@ -298,8 +298,8 @@ fn interruptions_cross_the_ffi_cause_by_cause() {
 
 #[test]
 fn tile_id_round_trips_through_the_ffi() {
-    use matrix_rtc_call_sdk::TileKind::{Person, ScreenShare};
-    for kind in [Person, ScreenShare] {
+    use matrix_rtc_call_sdk::TileKind::{Person, ScreenShare, ScreenShare2, ScreenShare3};
+    for kind in [Person, ScreenShare, ScreenShare2, ScreenShare3] {
         let id = matrix_rtc_call_sdk::TileId {
             member_id: "m".to_owned(),
             kind,
@@ -311,8 +311,21 @@ fn tile_id_round_trips_through_the_ffi() {
 
 #[test]
 fn stream_ref_converts_every_kind() {
-    use FfiStreamKind::{Camera, Data, Microphone, ScreenShare, ScreenShareAudio};
-    for kind in [Microphone, Camera, ScreenShare, ScreenShareAudio, Data] {
+    use FfiStreamKind::{
+        Camera, Data, Microphone, ScreenShare, ScreenShare2, ScreenShare3, ScreenShareAudio,
+        ScreenShareAudio2, ScreenShareAudio3,
+    };
+    for kind in [
+        Microphone,
+        Camera,
+        ScreenShare,
+        ScreenShareAudio,
+        Data,
+        ScreenShare2,
+        ScreenShare3,
+        ScreenShareAudio2,
+        ScreenShareAudio3,
+    ] {
         let (member_id, back): (String, matrix_rtc_transport::MediaStreamKind) = FfiStreamRef {
             member_id: "m".to_owned(),
             kind,

@@ -10,11 +10,22 @@
 
 Branch `intercom`, based on the upstream tag `v0.5.0`. Nothing is published to a Maven repository:
 `scripts/build-intercom-android.sh` builds the media variant for arm64-v8a and puts
-`io.element.android:matrix-rtc-android:0.5.0-intercom.5` into `~/.m2`, where InterCom's fork of element-call-android
+`io.element.android:matrix-rtc-android:0.5.0-intercom.6` into `~/.m2`, where InterCom's fork of element-call-android
 resolves it. It needs rustup with the `aarch64-linux-android` target, `cargo-ndk`, the Android NDK and a JDK.
 
 What differs from `v0.5.0`:
 
+- `0.5.0-intercom.6`: **a member's second and third screen share are streams of their own.** The desktop app can
+  share up to three screens or windows at once; the first is published as before, a further one with the track
+  name `screen:2` or `screen:3`, its sound `screen_audio:2` or `screen_audio:3`. A remote publication with source
+  `ScreenShare` so named is `MediaStreamKind::ScreenShare2` or `ScreenShare3` (`FfiStreamKind.SCREEN_SHARE2`, ... in
+  Kotlin), its sound `ScreenShareAudio2` or `ScreenShareAudio3`; any other name, none included, is the first share,
+  as before. Each is subscribed, constrained (the publication is found by its source and its name), received and
+  removed on its own, so the end of the second leaves the first alone, and its sound comes in two channels as the
+  first's. Each further share is a tile of its own, `TileKind::ScreenShare2` or `ScreenShare3`, a hero like the
+  first and ranked after the member's first share. The new kinds come after the old ones in each enum, whose order
+  is unchanged; one share is exactly as before. Our own publication of a further kind goes out under the same
+  names.
 - `0.5.0-intercom.5`: **a DM call can outlive the other person's leave.** `CallKind::Direct` gains
   `stay_when_alone` (`FfiCallKind.Direct.stayWhenAlone` in Kotlin, which every caller now states). With it the
   DM lifecycle does not end as `OthersLeft` when everyone else has left: the call stays in `InCall`, connected and

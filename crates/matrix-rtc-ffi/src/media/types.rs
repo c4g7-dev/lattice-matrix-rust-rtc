@@ -9,6 +9,10 @@
 use std::time::Duration;
 
 /// The kind of media stream (mirrors `matrix_rtc_transport::MediaStreamKind`).
+///
+/// InterCom: a member's second and third share, and their sound, are kinds of
+/// their own (peers publish them as `screen:2`, `screen_audio:2` and so on);
+/// the first is `ScreenShare` and `ScreenShareAudio`, as before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiStreamKind {
     Microphone,
@@ -16,6 +20,10 @@ pub enum FfiStreamKind {
     ScreenShare,
     ScreenShareAudio,
     Data,
+    ScreenShare2,
+    ScreenShare3,
+    ScreenShareAudio2,
+    ScreenShareAudio3,
 }
 
 impl From<FfiStreamKind> for matrix_rtc_transport::MediaStreamKind {
@@ -26,6 +34,10 @@ impl From<FfiStreamKind> for matrix_rtc_transport::MediaStreamKind {
             FfiStreamKind::ScreenShare => Self::ScreenShare,
             FfiStreamKind::ScreenShareAudio => Self::ScreenShareAudio,
             FfiStreamKind::Data => Self::Data,
+            FfiStreamKind::ScreenShare2 => Self::ScreenShare2,
+            FfiStreamKind::ScreenShare3 => Self::ScreenShare3,
+            FfiStreamKind::ScreenShareAudio2 => Self::ScreenShareAudio2,
+            FfiStreamKind::ScreenShareAudio3 => Self::ScreenShareAudio3,
         }
     }
 }
@@ -39,6 +51,10 @@ impl From<matrix_rtc_transport::MediaStreamKind> for FfiStreamKind {
             Kind::ScreenShare => Self::ScreenShare,
             Kind::ScreenShareAudio => Self::ScreenShareAudio,
             Kind::Data => Self::Data,
+            Kind::ScreenShare2 => Self::ScreenShare2,
+            Kind::ScreenShare3 => Self::ScreenShare3,
+            Kind::ScreenShareAudio2 => Self::ScreenShareAudio2,
+            Kind::ScreenShareAudio3 => Self::ScreenShareAudio3,
         }
     }
 }
@@ -196,10 +212,15 @@ pub struct FfiTileId {
 /// screen they are sharing. Not an [`FfiStreamKind`]: which stream a tile
 /// draws follows from this (person → camera, share → screen share), and a
 /// microphone is never a tile. Contract C1.
+///
+/// InterCom: a member's second and third share are tiles of their own, which
+/// draw `ScreenShare2` and `ScreenShare3`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiTileKind {
     Person,
     ScreenShare,
+    ScreenShare2,
+    ScreenShare3,
 }
 
 impl From<matrix_rtc_call_sdk::TileKind> for FfiTileKind {
@@ -207,6 +228,8 @@ impl From<matrix_rtc_call_sdk::TileKind> for FfiTileKind {
         match kind {
             matrix_rtc_call_sdk::TileKind::Person => Self::Person,
             matrix_rtc_call_sdk::TileKind::ScreenShare => Self::ScreenShare,
+            matrix_rtc_call_sdk::TileKind::ScreenShare2 => Self::ScreenShare2,
+            matrix_rtc_call_sdk::TileKind::ScreenShare3 => Self::ScreenShare3,
         }
     }
 }
@@ -216,6 +239,8 @@ impl From<FfiTileKind> for matrix_rtc_call_sdk::TileKind {
         match kind {
             FfiTileKind::Person => Self::Person,
             FfiTileKind::ScreenShare => Self::ScreenShare,
+            FfiTileKind::ScreenShare2 => Self::ScreenShare2,
+            FfiTileKind::ScreenShare3 => Self::ScreenShare3,
         }
     }
 }
@@ -1082,10 +1107,7 @@ impl From<FfiPublishOptions> for matrix_rtc_transport::PublishOptions {
             muted: options.muted,
             video_codec: options.video_codec.into(),
             video_encoding: options.video_encoding.unwrap_or_default().into(),
-            audio_encoding: options
-                .audio_encoding
-                .map(Into::into)
-                .unwrap_or_default(),
+            audio_encoding: options.audio_encoding.map(Into::into).unwrap_or_default(),
         }
     }
 }
