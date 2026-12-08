@@ -100,6 +100,38 @@ pub(crate) fn video_publish_options(
     }
 }
 
+/// InterCom: `options` with each encoder cap `limits` names in place of its
+/// own, the others as they were (livekit's own for a source of `width` by
+/// `height`, where it was published without any): what a later room
+/// publishes a track with after its encoding was changed live.
+pub(crate) fn with_encoding_limits(
+    options: &TrackPublishOptions,
+    width: u32,
+    height: u32,
+    limits: VideoEncodingLimits,
+) -> TrackPublishOptions {
+    if limits == VideoEncodingLimits::default() {
+        return options.clone();
+    }
+    let current = options.video_encoding.clone().unwrap_or_else(|| {
+        compute_appropriate_encoding(
+            options.source == TrackSource::Screenshare,
+            width,
+            height,
+            options.video_codec,
+        )
+    });
+    TrackPublishOptions {
+        video_encoding: Some(VideoEncoding {
+            max_bitrate: limits.max_bitrate_bps.unwrap_or(current.max_bitrate),
+            max_framerate: limits
+                .max_framerate
+                .map_or(current.max_framerate, f64::from),
+        }),
+        ..options.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +220,63 @@ mod tests {
                 VideoCodecPreference::Av1,
             ]
         );
+    }
+
+    #[test]
+    fn intercom_a_live_change_keeps_what_it_does_not_name() {
+        let published = video_publish_options(
+            TrackSource::Screenshare,
+            HD,
+            false,
+            VideoCodecPreference::Vp8,
+            VideoEncodingLimits {
+                max_bitrate_bps: Some(6_000_000),
+                max_framerate: Some(30),
+            },
+        );
+        let changed = with_encoding_limits(
+            &published,
+            HD.width,
+            HD.height,
+            VideoEncodingLimits {
+                max_bitrate_bps: Some(2_500_000),
+                max_framerate: None,
+            },
+        );
+        let encoding = changed.video_encoding.expect("an encoding");
+        assert_eq!(encoding.max_bitrate, 2_500_000);
+        assert_eq!(encoding.max_framerate, 30.0);
+        assert!(!changed.simulcast);
+        assert_eq!(changed.source, TrackSource::Screenshare);
+        // Nothing named: as it was.
+        let same = with_encoding_limits(
+            &published,
+            HD.width,
+            HD.height,
+            VideoEncodingLimits::default(),
+        );
+        assert_eq!(
+            same.video_encoding.expect("an encoding").max_bitrate,
+            6_000_000
+        );
+    }
+
+    #[test]
+    fn intercom_a_live_change_of_a_track_left_to_livekit_starts_from_livekits_own() {
+        let published = options(VideoCodecPreference::Auto, VideoEncodingLimits::default());
+        let changed = with_encoding_limits(
+            &published,
+            HD.width,
+            HD.height,
+            VideoEncodingLimits {
+                max_bitrate_bps: Some(1_000_000),
+                max_framerate: None,
+            },
+        );
+        let computed = compute_appropriate_encoding(false, HD.width, HD.height, VideoCodec::VP8);
+        let encoding = changed.video_encoding.expect("an encoding");
+        assert_eq!(encoding.max_bitrate, 1_000_000);
+        assert_eq!(encoding.max_framerate, computed.max_framerate);
+        assert!(changed.simulcast);
     }
 }
