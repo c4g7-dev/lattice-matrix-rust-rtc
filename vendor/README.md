@@ -8,7 +8,7 @@ path `livekit`), with `livekit-0.9.7-intercom.patch` applied. The root `Cargo.to
 place of the registry crate with `[patch.crates-io]`. `Cargo.toml.orig`, `Cargo.lock` and
 cargo's own bookkeeping files of the published crate are left out.
 
-The patch does two things, neither of which the published crate has a setting for:
+The patch does three things, none of which the published crate has a setting for:
 
 1. **A stereo audio publication.** `TrackPublishOptions` gains `stereo` (default `false`). When
    set, the `AddTrackRequest` of an audio track carries `stereo = true` and the `TF_STEREO`
@@ -20,6 +20,11 @@ The patch does two things, neither of which the published crate has a setting fo
    say stereo, and decodes such a section to one channel otherwise. An answer to an offer
    without a stereo section is left byte for byte as libwebrtc made it; an answer that no longer
    parses after the change is dropped in favour of the original.
+3. **A published video track's encoder capped live.** `LocalVideoTrack::set_top_layer_limits`
+   (`TopLayerLimits`: a bitrate, a frame rate, each optional) sets them on the sender's top
+   layer, the least scaled down, through `set_parameters`, without renegotiating, and holds them:
+   dynacast's re-application of the layers after a publisher answer applies them again, as it
+   does the layers' on and off. Upstream sets a track's encodings only when it publishes it.
 
 To check that nothing else differs:
 
@@ -29,4 +34,4 @@ diff -ru /tmp/livekit-0.9.7/src vendor/livekit/src       # what the patch file h
 ```
 
 Unit tests of the patch: in `vendor/livekit`, with a copy of the root `Cargo.lock` beside it,
-`cargo test --lib stereo`.
+`cargo test --lib stereo` and `cargo test --lib intercom`.

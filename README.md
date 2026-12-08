@@ -10,11 +10,21 @@
 
 Branch `intercom`, based on the upstream tag `v0.5.0`. Nothing is published to a Maven repository:
 `scripts/build-intercom-android.sh` builds the media variant for arm64-v8a and puts
-`io.element.android:matrix-rtc-android:0.5.0-intercom.6` into `~/.m2`, where InterCom's fork of element-call-android
+`io.element.android:matrix-rtc-android:0.5.0-intercom.7` into `~/.m2`, where InterCom's fork of element-call-android
 resolves it. It needs rustup with the `aarch64-linux-android` target, `cargo-ndk`, the Android NDK and a JDK.
 
 What differs from `v0.5.0`:
 
+- `0.5.0-intercom.7`: **a video publication's encoding changes while it is published.**
+  `LocalTrackHandle::set_video_encoding` (`FfiLocalTrack.setVideoEncoding` in Kotlin) takes a bitrate and a frame
+  rate, each optional (`VideoEncodingLimits`, a `None` keeping what it was), and sets them on the sender's top layer
+  without republishing: whoever receives the track goes on receiving it, at the new rate from the next frames. They
+  are held for the rooms the track is published on later, so a reconnection publishes with them, and re-applied
+  after a renegotiation as dynacast's layers are. The frames pushed may change size too; the encoder follows them,
+  while the size announced at publish stays what peers were told. The patched livekit crate gains
+  `LocalVideoTrack::set_top_layer_limits` for it (`vendor/README.md`). The server's budget for calls follows the
+  people who come, go and watch with it, and a running screen share changes its quality with it. Other
+  transports refuse it (`TransportError::Unsupported`), as before for anything they cannot do.
 - `0.5.0-intercom.6`: **a member's second and third screen share are streams of their own.** The desktop app can
   share up to three screens or windows at once; the first is published as before, a further one with the track
   name `screen:2` or `screen:3`, its sound `screen_audio:2` or `screen_audio:3`. A remote publication with source

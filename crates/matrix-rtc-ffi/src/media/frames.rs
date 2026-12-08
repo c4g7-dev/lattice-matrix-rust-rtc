@@ -35,7 +35,7 @@ use tokio::sync::Mutex as TokioMutex;
 use matrix_rtc_transport::{AudioFrame, LocalTrackHandle, VideoFrame};
 
 use super::MediaFfiError;
-use super::types::{FfiSendStats, FfiStreamKind};
+use super::types::{FfiSendStats, FfiStreamKind, FfiVideoEncodingLimits};
 
 /// A chunk of interleaved 16-bit PCM.
 #[derive(Clone, Debug, uniffi::Record)]
@@ -368,6 +368,19 @@ impl FfiLocalTrack {
     /// `None` for audio and before the first report.
     pub async fn send_stats(&self) -> Option<FfiSendStats> {
         self.inner.send_stats().await.map(Into::into)
+    }
+
+    /// Change a video publication's encoder caps while it is published,
+    /// without republishing it (InterCom): whoever receives it goes on
+    /// receiving it, at the new bitrate and frame rate from the next frames.
+    /// A `None` field keeps what it was; with simulcast the caps are the top
+    /// layer's. Held for a reconnection, which publishes with them. The frames
+    /// pushed through `captureVideo` may change size too: the encoder follows
+    /// them. Errors for audio, and once the publication is gone.
+    pub fn set_video_encoding(&self, limits: FfiVideoEncodingLimits) -> Result<(), MediaFfiError> {
+        self.inner
+            .set_video_encoding(limits.into())
+            .map_err(|error| MediaFfiError::Transport(error.to_string()))
     }
 }
 

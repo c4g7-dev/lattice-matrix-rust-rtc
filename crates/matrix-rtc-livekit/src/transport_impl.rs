@@ -31,6 +31,7 @@ use livekit::prelude::{
     LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, RemoteTrackPublication,
     RoomEvent, RtcAudioSource, TrackDimension, TrackKind, TrackPublication, TrackSource,
 };
+use livekit::track::TopLayerLimits;
 use livekit::track::VideoQuality as LkVideoQuality;
 use livekit::webrtc::audio_source::AudioSourceOptions;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
@@ -58,11 +59,12 @@ use matrix_rtc_transport::{
     LocalTrackHandle, MediaStreamKind, MediaTransport, OwnFocusTransport, PublishOptions,
     QualityLimit, QualityLimitation, ReceiveStats, RemoteTrackHandle, ResolvedConstraints,
     SendLayerStats, SendStats, SpeakingParticipant, StreamDemand, TransportConnection,
-    TransportError, VideoCodecPreference, VideoDetail, VideoFrame, VideoRotation,
+    TransportError, VideoCodecPreference, VideoDetail, VideoEncodingLimits, VideoFrame,
+    VideoRotation,
 };
 
 use crate::session::LiveKitSession;
-use crate::video_encoding::{supported_video_codecs, video_publish_options};
+use crate::video_encoding::{supported_video_codecs, video_publish_options, with_encoding_limits};
 use crate::{
     LiveKitTarget, LiveKitTransportConfig, SfuToken, acquire_token, identity_mapper, room_options,
 };
@@ -737,7 +739,7 @@ impl TransportConnection for LiveKitTransportConnection {
                         },
                         kind.is_screen_share(),
                     ),
-                    options: video_publish_options(
+                    options: Mutex::new(video_publish_options(
                         livekit_track_source(kind),
                         config,
                         // Below 480px livekit computes a single simulcast
@@ -747,7 +749,7 @@ impl TransportConnection for LiveKitTransportConnection {
                         options.simulcast && u32::max(config.width, config.height) >= 480,
                         codec,
                         options.video_encoding,
-                    ),
+                    )),
                 }
             }
             MediaStreamKind::Data => {
@@ -913,8 +915,10 @@ enum LocalSource {
     },
     Video {
         source: NativeVideoSource,
-        /// Fixed at publish, so every later room encodes the same way.
-        options: TrackPublishOptions,
+        /// Fixed at publish, so every later room encodes the same way;
+        /// InterCom: with the encoder caps changed since
+        /// (`set_video_encoding`), which a later room is published with too.
+        options: Mutex<TrackPublishOptions>,
     },
 }
 
@@ -973,7 +977,11 @@ impl LiveKitLocalTrack {
                 if muted {
                     track.mute();
                 }
-                (LocalTrack::Video(track), options.clone())
+                let options = options
+                    .lock()
+                    .expect("video options mutex poisoned")
+                    .clone();
+                (LocalTrack::Video(track), options)
             }
         };
         session
@@ -1057,6 +1065,37 @@ impl LocalTrackHandle for LiveKitLocalTrack {
                 Err(TransportError::Closed(error.to_string()))
             }
         }
+    }
+
+    /// InterCom: on the sender of the room it is published on now, and held
+    /// for the rooms it is published on later, which start with it.
+    fn set_video_encoding(&self, limits: VideoEncodingLimits) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(TransportError::Closed(
+                "this publication was unpublished".into(),
+            ));
+        }
+        let LocalSource::Video { source, options } = &self.source else {
+            return Err(TransportError::Unsupported(
+                "this publication is not video".into(),
+            ));
+        };
+        {
+            let resolution = source.video_resolution();
+            let mut options = options.lock().expect("video options mutex poisoned");
+            *options = with_encoding_limits(&options, resolution.width, resolution.height, limits);
+        }
+        if let Some(LocalTrack::Video(track)) = self.current_track() {
+            track
+                .set_top_layer_limits(TopLayerLimits {
+                    max_bitrate: limits.max_bitrate_bps,
+                    max_framerate: limits.max_framerate.map(f64::from),
+                })
+                .map_err(|error| {
+                    TransportError::Unsupported(format!("the encoder refused the change: {error}"))
+                })?;
+        }
+        Ok(())
     }
 
     async fn capture_audio(&self, frame: AudioFrame) -> Result<(), TransportError> {

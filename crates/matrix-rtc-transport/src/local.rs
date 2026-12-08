@@ -72,6 +72,18 @@ pub struct VideoEncodingLimits {
     pub max_framerate: Option<u32>,
 }
 
+impl VideoEncodingLimits {
+    /// These limits with each one `later` gives in place of its own: what a
+    /// publication is encoded within after a change that names only some
+    /// (InterCom, see [`LocalTrackHandle::set_video_encoding`]).
+    pub fn updated_by(self, later: VideoEncodingLimits) -> Self {
+        Self {
+            max_bitrate_bps: later.max_bitrate_bps.or(self.max_bitrate_bps),
+            max_framerate: later.max_framerate.or(self.max_framerate),
+        }
+    }
+}
+
 /// How an audio publication is encoded (InterCom).
 ///
 /// The default is what the transport does when nothing is said: a speech
@@ -268,6 +280,22 @@ pub trait LocalTrackHandle: MaybeSend {
         ))
     }
 
+    /// Change the encoder caps of a video publication while it is published,
+    /// without republishing it: whoever receives it goes on receiving the same
+    /// track, at the new bitrate and frame rate from the next frames on
+    /// (InterCom). A limit left `None` keeps what it was; with simulcast the
+    /// caps are the top layer's, as at publish. Held for the rooms it is
+    /// published on later, too, so a reconnection publishes with them.
+    ///
+    /// The frames pushed may change size as well, through
+    /// [`LocalTrackHandle::capture_video`]: the encoder follows them; the size
+    /// announced at publish stays what peers were told.
+    fn set_video_encoding(&self, _limits: VideoEncodingLimits) -> Result<(), TransportError> {
+        Err(TransportError::Unsupported(
+            "this publication's encoding cannot be changed".into(),
+        ))
+    }
+
     /// Per-layer send statistics for a video publication: what is encoded,
     /// at which size, and which layers dynacast has paused.
     ///
@@ -275,5 +303,60 @@ pub trait LocalTrackHandle: MaybeSend {
     /// exposes no send counters; the default. See [`SendStats`].
     async fn send_stats(&self) -> Option<SendStats> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_limit_replaces_only_what_it_names() {
+        let published = VideoEncodingLimits {
+            max_bitrate_bps: Some(6_000_000),
+            max_framerate: Some(30),
+        };
+        let bitrate_only = VideoEncodingLimits {
+            max_bitrate_bps: Some(2_500_000),
+            max_framerate: None,
+        };
+        assert_eq!(
+            published.updated_by(bitrate_only),
+            VideoEncodingLimits {
+                max_bitrate_bps: Some(2_500_000),
+                max_framerate: Some(30),
+            }
+        );
+        let both = VideoEncodingLimits {
+            max_bitrate_bps: Some(9_000_000),
+            max_framerate: Some(60),
+        };
+        assert_eq!(published.updated_by(both), both);
+        assert_eq!(
+            published.updated_by(VideoEncodingLimits::default()),
+            published
+        );
+        assert_eq!(
+            VideoEncodingLimits::default().updated_by(bitrate_only),
+            bitrate_only
+        );
+    }
+
+    struct Plain;
+
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl LocalTrackHandle for Plain {
+        fn kind(&self) -> MediaStreamKind {
+            MediaStreamKind::Camera
+        }
+    }
+
+    #[test]
+    fn a_transport_that_cannot_change_an_encoding_says_so() {
+        let error = Plain
+            .set_video_encoding(VideoEncodingLimits::default())
+            .expect_err("unsupported by default");
+        assert!(matches!(error, TransportError::Unsupported(_)));
     }
 }

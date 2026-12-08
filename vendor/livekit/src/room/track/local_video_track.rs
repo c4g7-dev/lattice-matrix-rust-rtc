@@ -109,6 +109,18 @@ pub struct LocalVideoTrack {
     publish_timing_tx: Arc<Mutex<Option<broadcast::Sender<PublishTimingEvent>>>>,
     /// Last qualities requested by dynacast, re-applied after renegotiation.
     subscribed_qualities: Arc<Mutex<Option<Vec<proto::SubscribedQuality>>>>,
+    /// InterCom: the caps on the top layer set while published, re-applied after renegotiation.
+    top_layer_limits: Arc<Mutex<TopLayerLimits>>,
+}
+
+/// InterCom: caps on the top layer of a published video track's encoder, see
+/// [`LocalVideoTrack::set_top_layer_limits`]. A field left `None` is left as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TopLayerLimits {
+    /// The most the layer is sent at, in bit/s.
+    pub max_bitrate: Option<u64>,
+    /// The most frames a second the layer is encoded at.
+    pub max_framerate: Option<f64>,
 }
 
 impl Debug for LocalVideoTrack {
@@ -155,6 +167,7 @@ impl LocalVideoTrack {
             packet_trailer_handler: Arc::new(Mutex::new(None)),
             publish_timing_tx: Arc::new(Mutex::new(None)),
             subscribed_qualities: Arc::new(Mutex::new(None)),
+            top_layer_limits: Arc::new(Mutex::new(TopLayerLimits::default())),
         }
     }
 
@@ -370,9 +383,45 @@ impl LocalVideoTrack {
     /// Re-applies the last dynacast qualities, since renegotiation re-enables paused layers.
     pub(crate) fn refresh_publishing_layers(&self) -> RoomResult<()> {
         let Some(qualities) = self.subscribed_qualities.lock().clone() else {
-            return Ok(());
+            // InterCom: the top layer's caps all the same.
+            return self.apply_top_layer_limits().map(|_| ());
         };
         self.apply_publishing_layers(&qualities)
+    }
+
+    /// InterCom: caps the top layer of this track's encoder (a single-layer track's one encoding) at
+    /// `limits` while it is published, without renegotiating: whoever receives it goes on receiving it,
+    /// at the new rate from the next frames. A field left `None` keeps what was set before, or what
+    /// the track was published with. Held, and applied again whenever dynacast re-applies the sender's
+    /// layers after a renegotiation. Returns whether a sender took them: before the track is published,
+    /// or once it is gone, they are only held.
+    pub fn set_top_layer_limits(&self, limits: TopLayerLimits) -> RoomResult<bool> {
+        {
+            let mut held = self.top_layer_limits.lock();
+            held.max_bitrate = limits.max_bitrate.or(held.max_bitrate);
+            held.max_framerate = limits.max_framerate.or(held.max_framerate);
+        }
+        self.apply_top_layer_limits()
+    }
+
+    /// InterCom: the held caps onto the sender's top layer, where they differ from it.
+    fn apply_top_layer_limits(&self) -> RoomResult<bool> {
+        let Some(transceiver) = self.transceiver() else {
+            return Ok(false);
+        };
+        let sender = transceiver.sender();
+        let mut params = sender.parameters();
+        if params.encodings.is_empty() {
+            return Ok(false);
+        }
+        let limits = *self.top_layer_limits.lock();
+        if cap_top_layer(&mut params.encodings, limits) {
+            sender.set_parameters(params).map_err(|e| {
+                RoomError::Internal(format!("failed to set sender parameters: {}", e))
+            })?;
+            log::debug!("top layer capped at {:?}", limits);
+        }
+        Ok(true)
     }
 
     fn apply_publishing_layers(&self, qualities: &[proto::SubscribedQuality]) -> RoomResult<()> {
@@ -405,6 +454,8 @@ impl LocalVideoTrack {
                 encoding.active = subscribed.enabled;
             }
         }
+        // InterCom: the top layer's caps survive the renegotiation as the layers do.
+        changed |= cap_top_layer(&mut params.encodings, *self.top_layer_limits.lock());
 
         let layers: Vec<String> = params
             .encodings
@@ -446,6 +497,33 @@ impl LocalVideoTrack {
     }
 }
 
+/// InterCom: sets `limits` on the top layer of `encodings`, the one sent at full size (the least
+/// scaled down, the first of several so scaled), where they differ from it; returns whether anything
+/// changed. livekit lists the layers from the top down, a browser from the bottom up: the scale says
+/// which is which either way.
+fn cap_top_layer(encodings: &mut [RtpEncodingParameters], limits: TopLayerLimits) -> bool {
+    let scale = |encoding: &RtpEncodingParameters| encoding.scale_resolution_down_by.unwrap_or(1.0);
+    let Some(top) =
+        encodings.iter_mut().reduce(|top, next| if scale(next) < scale(top) { next } else { top })
+    else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(bitrate) = limits.max_bitrate {
+        if top.max_bitrate != Some(bitrate) {
+            top.max_bitrate = Some(bitrate);
+            changed = true;
+        }
+    }
+    if let Some(framerate) = limits.max_framerate {
+        if top.max_framerate != Some(framerate) {
+            top.max_framerate = Some(framerate);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Merges `update` into `cached` by quality, leaving qualities missing from an update untouched.
 fn merge_qualities(
     cached: &mut Vec<proto::SubscribedQuality>,
@@ -465,6 +543,56 @@ mod tests {
 
     fn quality(quality: proto::VideoQuality, enabled: bool) -> proto::SubscribedQuality {
         proto::SubscribedQuality { quality: quality as i32, enabled }
+    }
+
+    fn layer(rid: &str, scale: f64, max_bitrate: u64) -> RtpEncodingParameters {
+        RtpEncodingParameters {
+            rid: rid.to_owned(),
+            scale_resolution_down_by: Some(scale),
+            max_bitrate: Some(max_bitrate),
+            max_framerate: Some(30.0),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn intercom_caps_the_top_layer_only() {
+        // As livekit lists them, top down.
+        let mut encodings =
+            vec![layer("f", 1.0, 3_000_000), layer("h", 2.0, 500_000), layer("q", 4.0, 150_000)];
+        let limits = TopLayerLimits { max_bitrate: Some(2_000_000), max_framerate: None };
+        assert!(cap_top_layer(&mut encodings, limits));
+        assert_eq!(encodings[0].max_bitrate, Some(2_000_000));
+        assert_eq!(encodings[0].max_framerate, Some(30.0));
+        assert_eq!(encodings[1].max_bitrate, Some(500_000));
+        assert_eq!(encodings[2].max_bitrate, Some(150_000));
+        // Again: nothing to change.
+        assert!(!cap_top_layer(&mut encodings, limits));
+        // A browser's order, bottom up.
+        let mut encodings = vec![layer("q", 4.0, 150_000), layer("f", 1.0, 3_000_000)];
+        assert!(cap_top_layer(
+            &mut encodings,
+            TopLayerLimits { max_bitrate: None, max_framerate: Some(60.0) }
+        ));
+        assert_eq!(encodings[1].max_framerate, Some(60.0));
+        assert_eq!(encodings[0].max_framerate, Some(30.0));
+    }
+
+    #[test]
+    fn intercom_caps_a_single_layer_and_ignores_none() {
+        let mut encodings =
+            vec![RtpEncodingParameters { rid: "q".to_owned(), ..Default::default() }];
+        assert!(!cap_top_layer(&mut encodings, TopLayerLimits::default()));
+        assert!(cap_top_layer(
+            &mut encodings,
+            TopLayerLimits { max_bitrate: Some(8_000_000), max_framerate: Some(15.0) }
+        ));
+        assert_eq!(encodings[0].max_bitrate, Some(8_000_000));
+        assert_eq!(encodings[0].max_framerate, Some(15.0));
+        assert!(!cap_top_layer(
+            &mut [],
+            TopLayerLimits { max_bitrate: Some(1), max_framerate: None }
+        ));
     }
 
     #[test]
